@@ -3,6 +3,7 @@
 Downloads the nextclade tree.json files on first run and keeps them in .cache/trees.
 """
 
+import csv
 import sys
 from pathlib import Path
 
@@ -41,6 +42,34 @@ def test_generator_reproduces_published_files(system, tag):
         assert yaml.safe_load(text) == yaml.safe_load(path.read_text()), rel
         compared += 1
     assert compared
+
+
+# The original dengue 2025-09-09 dirs stay unchanged because pipeline versions use their URL.
+# The fixed copies are what the generator produces for that tag.
+DENGUE_2025 = "2025-09-09--12-13-13Z"
+DENGUE_2025_FIXED = "2025-09-09--12-13-13Z-fixed-on-2026-12-14"
+FIXES = ROOT / "tests" / "dengue-2025-09-09--12-13-13Z-parent-fixes.tsv"
+
+
+def test_dengue_2025_fixed_copy_is_reproduced():
+    for rel, text in g.generate("dengue", DENGUE_2025, CACHE).items():
+        fixed = ROOT / rel.replace(f"/{DENGUE_2025}/", f"/{DENGUE_2025_FIXED}/")
+        assert yaml.safe_load(text) == yaml.safe_load(fixed.read_text()), fixed
+
+
+def test_dengue_2025_original_differs_only_in_listed_parents():
+    with FIXES.open() as f:
+        expected = {(r["file"], r["lineage"]): (r["old_parent"], r["new_parent"]) for r in csv.DictReader(f, delimiter="\t")}
+    actual = {}
+    for rel, text in g.generate("dengue", DENGUE_2025, CACHE).items():
+        old = yaml.safe_load((ROOT / rel).read_text())
+        new = yaml.safe_load(text)
+        assert old.keys() == new.keys(), rel
+        for k in new:
+            assert old[k]["aliases"] == new[k]["aliases"]
+            if old[k]["parents"] != new[k]["parents"]:
+                actual[(rel, k)] = (",".join(old[k]["parents"]), ",".join(new[k]["parents"]))
+    assert actual == expected
 
 
 def test_parent_rules():
