@@ -12,11 +12,11 @@
 3I_A.1.1:
   aliases: []
   parents:
-  - 3I_A
+  - 3I_A.1
 3I_A.1.2:
   aliases: []
   parents:
-  - 3I_A
+  - 3I_A.1
 3I_A.2:
   aliases: []
   parents:
@@ -98,11 +98,11 @@
 3III_B.2.1:
   aliases: []
   parents:
-  - 3III_B
+  - 3III_B.2
 3III_B.2.2:
   aliases: []
   parents:
-  - 3III_B
+  - 3III_B.2
 3III_B.3:
   aliases: []
   parents:
@@ -110,11 +110,11 @@
 3III_B.3.1:
   aliases: []
   parents:
-  - 3III_B
+  - 3III_B.3
 3III_B.3.2:
   aliases: []
   parents:
-  - 3III_B
+  - 3III_B.3
 3III_B.4:
   aliases: []
   parents:
@@ -134,11 +134,11 @@
 3III_C.2.1:
   aliases: []
   parents:
-  - 3III_C
+  - 3III_C.2
 3III_C.2.2:
   aliases: []
   parents:
-  - 3III_C
+  - 3III_C.2
 3V:
   aliases: []
   parents: []
