@@ -17,7 +17,7 @@ uv run scripts/generate_lineages.py dengue --dataset-tag 2026-10-06--17-37-18Z
 
 The lineage names are the label values in the dataset's `tree.json` at that tag. These are exactly the labels that Nextclade can assign with that dataset. The script does not use the tree's topology.
 
-Parents come from the nomenclature. Where names encode the parent, a one-line name rule gives it. Where names use aliases, the script reads the `parent:` field from the official designation repository at a pinned commit. The script adds every ancestor that the dataset does not assign itself, for example CCHF `IV` above `IV.1`. It fails if a label is missing from the designation repository, a parent is undefined or the hierarchy has a cycle.
+Parents come from the nomenclature. Where names encode the parent, a one-line name rule gives it. Where names use aliases, the script reads the `parent:` field from the official designation repository at a pinned commit. The script adds every ancestor that the dataset does not assign itself, for example CCHF `IV` above `IV.1`. It fails if any of these holds: a label does not follow the system's naming pattern, a label is missing from the designation repository, the dataset has no labels for an output, a parent is undefined, or the hierarchy has a cycle. The placeholders `None`, `Outgroup` and `unassigned` are roots in every system and skip these checks, because they are not part of any nomenclature.
 
 | System | Output | Nextclade dataset | Parents |
 |---|---|---|---|
@@ -34,7 +34,7 @@ The mpox `lineages.yaml` files (the `lineage` attribute without outbreak prefix)
 
 To add a system, add an entry to `SYSTEMS`. Its parent rule is a function from label to parent (or `None` for a root), or a `Designation` for a repository with `name` and `parent` fields.
 
-The tests check that the script reproduces the content (parsed YAML) of every published timestamped definition that it covers, except the duplicate `cchf/S/2025-09-12`. Older hand-made files differ from the script's output in order and comments. Run the tests with `uv run --with pytest --with pyyaml pytest tests`. The first run downloads the trees and designation archives into `.cache/`.
+The tests check that the script reproduces the content (parsed YAML) of every published timestamped definition that it covers, except the duplicates `cchf/S/2025-09-12` and `marburg/2025-11-24/lineages.yml`. The dengue files were written by this script, so tests with hand-written dengue cases check the dengue rule itself. Older hand-made files differ from the script's output in order and comments. Run the tests with `uv run --with pytest --with pyyaml pytest tests`. The first run downloads the trees and designation archives into `.cache/trees`.
 
 ## Contributing
 

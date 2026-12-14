@@ -71,15 +71,79 @@ def test_dengue_2025_original_differs_only_in_listed_parents():
     assert actual == expected
 
 
-def test_parent_rules():
-    assert g.dengue_parent("1I_E.1.1") == "1I_E.1"
-    assert g.dengue_parent("1I_E") == "1I"
-    assert g.dengue_parent("1I") is None
+# Written by hand from the dengue nomenclature (Hill et al. 2024), not from generated files.
+DENGUE_PARENTS = [
+    ("1I", None),  # genotype
+    ("4IV", None),
+    ("2III_D", "2III"),  # major lineage
+    ("1V_AB", "1V"),
+    ("2III_D.1", "2III_D"),  # depth 1
+    ("2III_D.1.2", "2III_D.1"),  # depth 2
+    ("2II_F.1.1.10", "2II_F.1.1"),  # depth 3, multi-digit
+    ("1I_E.1.12.3", "1I_E.1.12"),  # depth 3 under a multi-digit level
+    ("4II_A.1.1.2.10", "4II_A.1.1.2"),  # depth 4
+]
+
+
+@pytest.mark.parametrize("label,parent", DENGUE_PARENTS)
+def test_dengue_parent(label, parent):
+    assert g.dengue_parent(label) == parent
+
+
+def test_dengue_build_gives_full_chain_and_placeholder_roots():
+    h = g.build({"2II_F.1.1.10", "None", "Outgroup", "unassigned"}, g.dengue_parent)
+    assert h == {
+        "2II_F.1.1.10": ["2II_F.1.1"], "2II_F.1.1": ["2II_F.1"], "2II_F.1": ["2II_F"], "2II_F": ["2II"],
+        "2II": [], "None": [], "Outgroup": [], "unassigned": [],
+    }
+
+
+@pytest.mark.parametrize("rule,label", [
+    (g.dengue_parent, "1I.1"),
+    (g.dengue_parent, "DENV1"),
+    (g.dengue_parent, "Unassigned"),
+    (g.dengue_parent, "1I_E.1a"),
+    (g.hmpv_parent, "A2b"),
+    (g.cchf_parent, "IV.a"),
+    (g.marburg_parent, "MARV-A"),
+])
+def test_name_rules_reject_malformed_labels(rule, label):
+    with pytest.raises(ValueError, match="naming pattern"):
+        rule(label)
+
+
+def test_other_name_rules():
     assert g.hmpv_parent("A2.2.1") == "A2.2"
     assert g.hmpv_parent("A2") == "A"
     assert g.hmpv_parent("B") is None
-    assert g.dotted_parent("MARV.A.1") == "MARV.A"
-    assert g.dotted_parent("IV") is None
+    assert g.cchf_parent("IV.1") == "IV"
+    assert g.cchf_parent("IV") is None
+    assert g.marburg_parent("MARV.A.1") == "MARV.A"
+    assert g.marburg_parent("RAVV") is None
+
+
+def test_render_quotes_keys_that_yaml_would_not_read_as_strings():
+    labels = ["1.1", "No", "1_0", "null", "true", "0x10", "A.1", "sh2017/A.1"]
+    h = {k: [] for k in labels}
+    h["child"] = ["1.1"]
+    parsed = yaml.safe_load(g.render(h))
+    assert set(parsed) == set(h)
+    assert all(type(k) is str for k in parsed)
+    assert parsed["child"]["parents"] == ["1.1"]
+    assert all(g.yaml_key(k) == k for k in ["2III_D.1.2", "sh2017/A.1", "None", "unassigned", "MARV.A"])
+
+
+def test_empty_output_is_an_error(monkeypatch):
+    monkeypatch.setattr(g, "fetch_tree", lambda *a: {"tree": {"node_attrs": {}}})
+    with pytest.raises(SystemExit, match="no outbreakLineage labels"):
+        g.generate("mpox", "2000-01-01--00-00-00Z")
+
+
+def test_placeholders_are_roots_without_a_designation_lookup():
+    rule = g.Designation("x/y", "0" * 40, "*.yml", _parents={"A": None})
+    assert g.build({"A", "unassigned", "None"}, rule) == {"A": [], "unassigned": [], "None": []}
+    with pytest.raises(ValueError, match="not designated"):
+        g.build({"A", "Unassigned"}, rule)
 
 
 def test_build_adds_ancestors_and_keeps_placeholders_as_roots():

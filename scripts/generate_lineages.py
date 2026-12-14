@@ -13,6 +13,7 @@ labels that Nextclade can assign. The tree's topology is not used.
 
 Parents come from the nomenclature.
 - Name rules (dengue, hmpv, CCHF, Marburg) derive the parent from the label, e.g. 1I_E.1.1 -> 1I_E.1.
+  A label that does not follow the system's naming pattern is an error.
 - Designation repositories (RSV, mpox outbreak lineages) give each lineage's parent in a `parent:`
   field. They are read at a pinned commit, because their names use aliases (RSV B.D.E.1 sits under
   B.D.4.1.1).
@@ -43,13 +44,26 @@ Hierarchy = dict[str, list[str]]
 ParentRule = Callable[[str], "str | None"]
 
 
-def dotted_parent(label: str) -> str | None:
-    """MARV.A.1 -> MARV.A -> MARV -> root (CCHF, Marburg)."""
+def check_name(label: str, pattern: str, system: str) -> None:
+    if not re.fullmatch(pattern, label):
+        raise ValueError(f"{label!r} does not follow the {system} naming pattern {pattern}")
+
+
+def cchf_parent(label: str) -> str | None:
+    """IV.1 -> IV -> root."""
+    check_name(label, r"[IVX]+(\.\d+)*", "CCHF")
+    return label.rsplit(".", 1)[0] if "." in label else None
+
+
+def marburg_parent(label: str) -> str | None:
+    """MARV.A.1 -> MARV.A -> MARV -> root."""
+    check_name(label, r"(MARV|RAVV)(\.[A-Z0-9]+)*", "Marburg")
     return label.rsplit(".", 1)[0] if "." in label else None
 
 
 def hmpv_parent(label: str) -> str | None:
     """A2.2.1 -> A2.2 -> A2 -> A -> root."""
+    check_name(label, r"[AB](\d+(\.\d+)*)?", "hmpv")
     if "." in label:
         return label.rsplit(".", 1)[0]
     stripped = label.rstrip("0123456789")
@@ -58,6 +72,7 @@ def hmpv_parent(label: str) -> str | None:
 
 def dengue_parent(label: str) -> str | None:
     """2III_D.1.2 -> 2III_D.1 -> 2III_D -> 2III -> root (Hill et al. 2024)."""
+    check_name(label, r"[1-4][IVX]+(_[A-Z]+(\.\d+)*)?", "dengue")
     if "_" not in label:
         return None
     return label.rsplit(".", 1)[0] if "." in label else label.split("_")[0]
@@ -151,9 +166,9 @@ SYSTEMS: dict[str, list[Output]] = {
     "rsv-a": [Output("rsv-a", ["nextstrain/rsv/a/EPI_ISL_412866"], RSV_A)],
     "rsv-b": [Output("rsv-b", ["nextstrain/rsv/b/EPI_ISL_1653999"], RSV_B)],
     "hmpv": [Output("hmpv", ["nextstrain/hmpv/all-clades/NC_039199"], hmpv_parent)],
-    "cchf-S": [Output("cchf/S", ["community/pathoplexus/cchfv/S"], dotted_parent, extra=["unassigned"])],
+    "cchf-S": [Output("cchf/S", ["community/pathoplexus/cchfv/S"], cchf_parent, extra=["unassigned"])],
     "marburg": [
-        Output("marburg", ["community/genspectrum/marburg/HK1980/all-lineages"], dotted_parent, extra=["unassigned"])
+        Output("marburg", ["community/genspectrum/marburg/HK1980/all-lineages"], marburg_parent, extra=["unassigned"])
     ],
 }
 
@@ -199,6 +214,8 @@ def build(labels: set[str], parent: ParentRule, extra: list[str] = ()) -> Hierar
         label = todo.pop()
         if label in h:
             continue
+        # Nextclade and Pathoplexus emit the placeholders outside every nomenclature, and no
+        # designation repository lists them. They are roots for every system and skip the rule.
         p = None if label in PLACEHOLDERS else parent(label)
         h[label] = [p] if p else []
         if p and p not in h:
@@ -224,9 +241,18 @@ def validate(h: Hierarchy) -> None:
 
     for k in h:
         visit(k, [])
-    errors += [f"{k}: not a plain YAML key" for k in h if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./-]*", k)]
+    errors += [f"{k!r}: unexpected characters" for k in h if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./-]*", k)]
     if errors:
         raise ValueError("invalid hierarchy:\n" + "\n".join(errors))
+
+
+def yaml_key(label: str) -> str:
+    """The label as a YAML scalar that reads back as the same string; quoted only where needed."""
+    try:
+        plain = yaml.safe_load(f"{label}: x")
+    except yaml.YAMLError:
+        plain = None
+    return label if plain == {label: "x"} else json.dumps(label)
 
 
 def natural_key(label: str) -> list[tuple[int, int | str]]:
@@ -257,8 +283,8 @@ def render(h: Hierarchy) -> str:
         walk(k)
     lines = []
     for k in order:
-        lines.append(f"{k}:\n  aliases: []\n")
-        lines.append("  parents:\n" + "".join(f"  - {p}\n" for p in h[k]) if h[k] else "  parents: []\n")
+        lines.append(f"{yaml_key(k)}:\n  aliases: []\n")
+        lines.append("  parents:\n" + "".join(f"  - {yaml_key(p)}\n" for p in h[k]) if h[k] else "  parents: []\n")
     return "".join(lines)
 
 
@@ -270,8 +296,7 @@ def generate(system: str, tag: str, cache: Path | None = None) -> dict[str, str]
             o.parent.cache = cache
         labels = dataset_labels([fetch_tree(d, tag, cache) for d in o.datasets], o.attr)
         if not labels:
-            print(f"skipping {o.path}/{o.filename}: no {o.attr} labels in the dataset at {tag}", file=sys.stderr)
-            continue
+            raise SystemExit(f"{o.path}/{o.filename}: no {o.attr} labels in {', '.join(o.datasets)} at {tag}")
         out[f"definitions/{o.path}/{tag}/{o.filename}"] = render(build(labels, o.parent, o.extra))
     return out
 
