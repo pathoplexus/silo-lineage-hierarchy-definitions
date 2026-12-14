@@ -7,7 +7,7 @@ Each lineage's parent is the lineage one level up in its name, for example `2III
 To generate the files for a newer dataset tag, run
 
 ```sh
-python scripts/generate_lineages.py dengue --dataset-tag <tag>
+uv run scripts/generate_lineages.py dengue --dataset-tag <tag>
 ```
 
 ## 2025-09-09--12-13-13Z and the fixed copy

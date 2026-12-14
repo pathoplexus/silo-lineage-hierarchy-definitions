@@ -1,78 +1,46 @@
-#!/usr/bin/env python3
-"""Generate SILO lineage definition files from Nextclade datasets.
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["pyyaml"]
+# ///
+"""Generate SILO lineage definition files for a Nextclade dataset tag.
 
-    python scripts/generate_lineages.py <system> --dataset-tag <tag>   # e.g. dengue 2026-10-06--17-37-18Z
-    python scripts/generate_lineages.py --list
+    uv run scripts/generate_lineages.py <system> --dataset-tag <tag>   # e.g. dengue 2026-10-06--17-37-18Z
+    uv run scripts/generate_lineages.py --list
 
-For each output of a system, the script downloads the dataset's tree.json at that tag, derives
-each label's parent, validates the result and writes definitions/<path>/<tag>/<filename>.
+Lineage names are the label values in the dataset's tree.json at that tag, which are exactly the
+labels that Nextclade can assign. The tree's topology is not used.
 
-The tree defines which labels exist, namely every label that Nextclade can assign at that tag.
-Each system has its own parent rule, which is one small function.
-- Name rules (dotted_parent, dengue_parent, hmpv_parent) derive the parent from the label, as the
-  nomenclature defines it. Intermediates that are not on the tree (e.g. CCHF IV above IV.1) are added.
-  The tree serves as a cross-check, and a warning is printed where its topology disagrees.
-- tree_parents takes the label of the nearest ancestor node that carries a different label. It is
-  used for mpox and RSV, whose aliased names (mpox B.1 = A.1.1.1, RSV B.D.E.1 under B.D.4.1.1) do
-  not encode the parent.
-A reference tree alone is not reliable where a name rule exists. The hmpv tree is rooted inside B,
-and in the 2025-09-09 dengue trees 1I_A, 1I_B and 2III_A do not sit under their genotype.
+Parents come from the nomenclature.
+- Name rules (dengue, hmpv, CCHF, Marburg) derive the parent from the label, e.g. 1I_E.1.1 -> 1I_E.1.
+- Designation repositories (RSV, mpox outbreak lineages) give each lineage's parent in a `parent:`
+  field. They are read at a pinned commit, because their names use aliases (RSV B.D.E.1 sits under
+  B.D.4.1.1).
+Ancestors that are not in the dataset (e.g. CCHF IV above IV.1) are added.
 """
 
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import re
 import sys
+import tarfile
 import urllib.error
 import urllib.request
 from collections import defaultdict
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Callable
+
+import yaml
 
 DATA = "https://data.clades.nextstrain.org/v3"
 PLACEHOLDERS = {"None", "Outgroup", "unassigned"}
 
 Hierarchy = dict[str, list[str]]
-
-
-def walk_tree(trees: list[dict], attr: str) -> tuple[dict[str, set[str]], dict[str, set[str]], dict[str, int]]:
-    """Per label of node attribute `attr`: tree parents, all tree ancestors, and how often the label starts a subtree.
-
-    Placeholder labels (unassigned, ...) are skipped when looking for the parent.
-    """
-    parents: dict[str, set[str]] = {}
-    ancestors: dict[str, set[str]] = {}
-    entries: dict[str, int] = defaultdict(int)
-    for tree in trees:
-        stack: list[tuple[dict, str | None, tuple[str, ...]]] = [(tree["tree"], None, ())]
-        while stack:
-            node, inherited, above = stack.pop()  # above: non-placeholder labels on the path, nearest last
-            value = node.get("node_attrs", {}).get(attr, {}).get("value") or inherited
-            if value is not None and value != inherited:
-                entries[value] += 1
-                parents.setdefault(value, set())
-                ancestors.setdefault(value, set()).update(above)
-                if above and value not in PLACEHOLDERS:
-                    parents[value].add(above[-1])
-                if value not in PLACEHOLDERS:
-                    above = above + (value,)
-            stack.extend((c, value, above) for c in node.get("children", []))
-    return parents, ancestors, entries
-
-
-def tree_parents(trees: list[dict], attr: str) -> dict[str, set[str]]:
-    """Parent = label of the nearest ancestor node with a different, non-placeholder label."""
-    parents, _, entries = walk_tree(trees, attr)
-    split = sorted(k for k, n in entries.items() if n > 1 and k not in PLACEHOLDERS)
-    if split:
-        print(f"warning: labels found in several separate subtrees: {split}", file=sys.stderr)
-    errors = [f"{k}: several parents in the tree: {sorted(ps)}" for k, ps in parents.items() if len(ps) > 1]
-    if errors:
-        raise ValueError("\n".join(errors))
-    return parents
+ParentRule = Callable[[str], "str | None"]
 
 
 def dotted_parent(label: str) -> str | None:
@@ -89,76 +57,103 @@ def hmpv_parent(label: str) -> str | None:
 
 
 def dengue_parent(label: str) -> str | None:
-    """2III_D.1.2 -> 2III_D.1 -> 2III_D -> 2III -> root."""
+    """2III_D.1.2 -> 2III_D.1 -> 2III_D -> 2III -> root (Hill et al. 2024)."""
     if "_" not in label:
         return None
     return label.rsplit(".", 1)[0] if "." in label else label.split("_")[0]
 
 
-def name_parents(rule: Callable[[str], str | None]) -> Callable[[list[dict], str], dict[str, set[str]]]:
-    """Plugin from a name rule; adds missing intermediates and warns where the tree disagrees."""
+@dataclass
+class Designation:
+    """Parent rule read from the `parent:` fields of a designation repository at a pinned commit.
 
-    def parents(trees: list[dict], attr: str) -> dict[str, set[str]]:
-        from_tree, tree_ancestors, _ = walk_tree(trees, attr)
-        out: dict[str, set[str]] = {}
-        todo = list(from_tree)
-        while todo:
-            label = todo.pop()
-            if label in out:
-                continue
-            p = None if label in PLACEHOLDERS else rule(label)
-            out[label] = {p} if p else set()
-            if p and p not in out:
-                todo.append(p)
-        for label in from_tree:
-            for p in out[label]:
-                if p in from_tree and p not in tree_ancestors[label]:
-                    print(f"warning: {label}: name parent {p} is not its ancestor in the tree", file=sys.stderr)
-        return out
+    `pattern` selects the lineage files; with `outbreak_prefix`, names become <outbreak dir>/<name>.
+    """
 
-    return parents
+    repo: str
+    commit: str
+    pattern: str
+    outbreak_prefix: bool = False
+    _parents: dict[str, str | None] | None = field(default=None, repr=False)
+    cache: Path | None = field(default=None, repr=False)
+
+    def load(self) -> dict[str, str | None]:
+        if self._parents is None:
+            self._parents = {}
+            for path, doc in read_repo_yaml(self.repo, self.commit, self.pattern, self.cache):
+                prefix = f"{path.parent.name}/" if self.outbreak_prefix else ""
+                parent = doc.get("parent")
+                self._parents[prefix + doc["name"]] = (
+                    None if parent in (None, "None", "none") else prefix + parent
+                )
+        return self._parents
+
+    def __call__(self, label: str) -> str | None:
+        parents = self.load()
+        if label not in parents:
+            raise ValueError(f"{label} is not designated in {self.repo} at {self.commit}")
+        return parents[label]
+
+
+def read_repo_yaml(repo: str, commit: str, pattern: str, cache: Path | None):
+    """(path, parsed YAML) for files matching `pattern` in a GitHub repo at a commit."""
+    local = cache / f"{repo.replace('/', '_')}__{commit}.tar.gz" if cache else None
+    if local and local.exists():
+        raw = local.read_bytes()
+    else:
+        with urllib.request.urlopen(f"https://codeload.github.com/{repo}/tar.gz/{commit}", timeout=120) as r:
+            raw = r.read()
+        if local:
+            local.parent.mkdir(parents=True, exist_ok=True)
+            local.write_bytes(raw)
+    with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
+        for member in tar.getmembers():
+            path = PurePosixPath(*PurePosixPath(member.name).parts[1:])  # drop "<repo>-<commit>/"
+            if member.isfile() and path.match(pattern):
+                yield path, yaml.safe_load(tar.extractfile(member))
 
 
 @dataclass
 class Output:
     path: str  # under definitions/, without the tag
     datasets: list[str]  # nextclade dataset paths; several are merged (e.g. dengue/all)
+    parent: ParentRule
     attr: str = "clade_membership"  # node attribute holding the label nextclade assigns
     filename: str = "lineages.yaml"
     extra: list[str] = field(default_factory=list)  # placeholder labels always defined as roots
-    parents: Callable[[list[dict], str], dict[str, set[str]]] = tree_parents
 
 
 DENV = [f"community/v-gen-lab/dengue/denv{i}" for i in range(1, 5)]
-DENGUE_EXTRA = sorted(PLACEHOLDERS)
-DOTTED = name_parents(dotted_parent)
+RSV_A = Designation("rsv-lineages/lineage-designation-A", "06d6e9c8eaf44925ef8f28799982d8f1f3e99b51", "lineages/*.yml")
+RSV_B = Designation("rsv-lineages/lineage-designation-B", "66b2143764995aa1d312eb44cd091101724ef097", "lineages/*.yml")
+MPOX_OUTBREAKS = Designation(
+    "mpxv-lineages/lineage-designation",
+    "6ad7809748c2b878d7607d8e4a36bbb677e05395",
+    "definitions/*/*/*.yml",
+    outbreak_prefix=True,
+)
 
 SYSTEMS: dict[str, list[Output]] = {
     "dengue": [
-        Output(path, ds, extra=DENGUE_EXTRA, parents=name_parents(dengue_parent))
+        Output(path, ds, dengue_parent, extra=sorted(PLACEHOLDERS))
         for path, ds in [(f"dengue/{d.rsplit('/', 1)[1]}", [d]) for d in DENV] + [("dengue/all", DENV)]
     ],
     "mpox": [
-        Output("mpox", ["nextstrain/mpox/all-clades"], attr="lineage", extra=["None"]),
         Output(
             "mpox",
             ["nextstrain/mpox/all-clades"],
+            MPOX_OUTBREAKS,
             attr="outbreakLineage",
             filename="outbreak-lineages.yaml",
             extra=["None"],
         ),
     ],
-    "rsv-a": [Output("rsv-a", ["nextstrain/rsv/a/EPI_ISL_412866"])],
-    "rsv-b": [Output("rsv-b", ["nextstrain/rsv/b/EPI_ISL_1653999"])],
-    "hmpv": [Output("hmpv", ["nextstrain/hmpv/all-clades/NC_039199"], parents=name_parents(hmpv_parent))],
-    "cchf-S": [Output("cchf/S", ["community/pathoplexus/cchfv/S"], extra=["unassigned"], parents=DOTTED)],
+    "rsv-a": [Output("rsv-a", ["nextstrain/rsv/a/EPI_ISL_412866"], RSV_A)],
+    "rsv-b": [Output("rsv-b", ["nextstrain/rsv/b/EPI_ISL_1653999"], RSV_B)],
+    "hmpv": [Output("hmpv", ["nextstrain/hmpv/all-clades/NC_039199"], hmpv_parent)],
+    "cchf-S": [Output("cchf/S", ["community/pathoplexus/cchfv/S"], dotted_parent, extra=["unassigned"])],
     "marburg": [
-        Output(
-            "marburg",
-            ["community/genspectrum/marburg/HK1980/all-lineages"],
-            extra=["unassigned"],
-            parents=DOTTED,
-        )
+        Output("marburg", ["community/genspectrum/marburg/HK1980/all-lineages"], dotted_parent, extra=["unassigned"])
     ],
 }
 
@@ -183,21 +178,37 @@ def fetch_tree(dataset: str, tag: str, cache: Path | None) -> dict:
     return tree
 
 
-def build(output: Output, trees: list[dict]) -> Hierarchy:
-    found = output.parents(trees, output.attr)
-    assignable = set(walk_tree(trees, output.attr)[0])
+def dataset_labels(trees: list[dict], attr: str) -> set[str]:
+    """Every value of node attribute `attr` in the trees, i.e. every label Nextclade can assign."""
+    labels: set[str] = set()
+    stack = [t["tree"] for t in trees]
+    while stack:
+        node = stack.pop()
+        value = node.get("node_attrs", {}).get(attr, {}).get("value")
+        if value:
+            labels.add(value)
+        stack.extend(node.get("children", []))
+    return labels
+
+
+def build(labels: set[str], parent: ParentRule, extra: list[str] = ()) -> Hierarchy:
+    """Hierarchy over the labels and all their ancestors under the parent rule."""
     h: Hierarchy = {}
-    for label, parents in found.items():
-        h[label] = [] if label in PLACEHOLDERS else sorted(parents)
-    for label in output.extra:
-        h.setdefault(label, [])
-    validate(h, assignable)
+    todo = sorted(set(labels) | set(extra))
+    while todo:
+        label = todo.pop()
+        if label in h:
+            continue
+        p = None if label in PLACEHOLDERS else parent(label)
+        h[label] = [p] if p else []
+        if p and p not in h:
+            todo.append(p)
+    validate(h)
     return h
 
 
-def validate(h: Hierarchy, assignable: set[str]) -> None:
+def validate(h: Hierarchy) -> None:
     errors = [f"{k}: parent {p} is not defined" for k, ps in h.items() for p in ps if p not in h]
-    errors += [f"{k}: assignable by nextclade but not defined" for k in assignable - h.keys()]
     state: dict[str, int] = {}
 
     def visit(k: str, trail: list[str]) -> None:
@@ -255,11 +266,13 @@ def generate(system: str, tag: str, cache: Path | None = None) -> dict[str, str]
     """Relative output path -> file content for every output of a system."""
     out = {}
     for o in SYSTEMS[system]:
-        trees = [fetch_tree(d, tag, cache) for d in o.datasets]
-        if not walk_tree(trees, o.attr)[0]:
-            print(f"skipping {o.path}/{o.filename}: no {o.attr} labels in the tree at {tag}", file=sys.stderr)
+        if isinstance(o.parent, Designation):
+            o.parent.cache = cache
+        labels = dataset_labels([fetch_tree(d, tag, cache) for d in o.datasets], o.attr)
+        if not labels:
+            print(f"skipping {o.path}/{o.filename}: no {o.attr} labels in the dataset at {tag}", file=sys.stderr)
             continue
-        out[f"definitions/{o.path}/{tag}/{o.filename}"] = render(build(o, trees))
+        out[f"definitions/{o.path}/{tag}/{o.filename}"] = render(build(labels, o.parent, o.extra))
     return out
 
 
@@ -268,13 +281,14 @@ def main() -> None:
     ap.add_argument("system", nargs="?", choices=sorted(SYSTEMS))
     ap.add_argument("--dataset-tag", help="nextclade dataset tag, e.g. 2026-10-06--17-37-18Z")
     ap.add_argument("--root", default=Path(__file__).resolve().parent.parent, type=Path, help="repo root")
-    ap.add_argument("--cache-dir", type=Path, help="keep downloaded tree.json files here")
+    ap.add_argument("--cache-dir", type=Path, help="keep downloaded trees and designation archives here")
     ap.add_argument("--list", action="store_true", help="list systems and their outputs")
     a = ap.parse_args()
     if a.list:
         for name, outs in SYSTEMS.items():
             for o in outs:
-                print(f"{name}: definitions/{o.path}/<tag>/{o.filename} <- {', '.join(o.datasets)} [{o.attr}]")
+                rule = f"{o.parent.repo}@{o.parent.commit[:7]}" if isinstance(o.parent, Designation) else o.parent.__name__
+                print(f"{name}: definitions/{o.path}/<tag>/{o.filename} <- {', '.join(o.datasets)} [{o.attr}], parents: {rule}")
         return
     if not a.system or not a.dataset_tag:
         ap.error("system and --dataset-tag are required")
