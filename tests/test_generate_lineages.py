@@ -17,6 +17,7 @@ CACHE = ROOT / ".cache" / "trees"
 
 # Published timestamped definitions, with the system and dataset tag they are generated from.
 PUBLISHED = [
+    ("dengue", "2026-10-06--17-37-18Z"),
     ("mpox", "2025-09-09--12-13-13Z"),
     ("mpox", "2026-07-07--14-07-11Z"),
     ("rsv-a", "2024-11-27--02-51-00Z"),
